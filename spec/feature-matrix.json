@@ -57,6 +57,13 @@
       "iphone": "shared",
       "android": "shared"
     },
+    "daily-count-opt-out": {
+      "title": "Anonymous daily count opt-out",
+      "core": "ardia-telemetry",
+      "desktop": "implemented",
+      "iphone": "desktop-only:desktop-only-daily-active-ping",
+      "android": "desktop-only:desktop-only-daily-active-ping"
+    },
     "downloads": {
       "title": "Downloads manager",
       "core": "ardia-mobile-store",
