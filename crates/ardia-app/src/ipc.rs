@@ -99,7 +99,41 @@ impl AppCoordinator {
                 Ok(crate::control_protocol::hello(&version))
             }
             "caller" => {
-                let known = self.with_program_control(|book| book.note_caller(connection));
+                if let Some(problem) =
+                    crate::control_methods::params_problem("caller", params, &["caller", "title"])
+                {
+                    return Err(problem);
+                }
+                let caller = match params.get("caller") {
+                    None | Some(Value::Null) => None,
+                    Some(raw @ Value::Object(_)) => {
+                        crate::program_control::parse_control_caller(raw)
+                    }
+                    Some(_) => {
+                        return Err(ControlError::new(
+                            "bad_request",
+                            "caller: caller must be an object.",
+                        ));
+                    }
+                };
+                let title = match params.get("title") {
+                    None => crate::program_control::TitleUpdate::Keep,
+                    Some(Value::Null) => crate::program_control::TitleUpdate::Clear,
+                    Some(Value::String(text)) => {
+                        match crate::program_control::clean_control_title(text) {
+                            Some(cleaned) => crate::program_control::TitleUpdate::Set(cleaned),
+                            None => crate::program_control::TitleUpdate::Clear,
+                        }
+                    }
+                    Some(_) => {
+                        return Err(ControlError::new(
+                            "bad_request",
+                            "caller: title must be a string or null.",
+                        ));
+                    }
+                };
+                let known =
+                    self.with_program_control(|book| book.update_caller(connection, caller, title));
                 Ok(json!({ "ok": known }))
             }
             "run" => {
@@ -136,8 +170,7 @@ impl AppCoordinator {
                         "input is only available when Ardia starts with ARDIA_TEST_INPUT=1",
                     ));
                 }
-                let steps = crate::synthetic_input::parse(params)
-                    .map_err(|problem| ControlError::new("bad_request", problem))?;
+                let steps = crate::synthetic_input::requested(params)?;
                 let state = self.store().snapshot();
                 let window = match text(params, "window") {
                     Some(id) if crate::shell::INPUT_WINDOWS.contains(&id) => WindowId::new(id),
@@ -171,7 +204,6 @@ impl AppCoordinator {
                 }
                 Ok(json!({ "opened": true }))
             }
-            crate::control_protocol::OPEN_QUEUED => self.open_queued(params),
             crate::control_protocol::OPEN_URLS => self.open_launch_urls(params, activation),
             crate::control_protocol::OPEN_WINDOW => self.open_launch_window(params),
             "new_tab" => {
@@ -329,45 +361,6 @@ impl AppCoordinator {
         }
     }
 
-    pub(super) fn open_queued(&self, params: &Value) -> Result<Value, ControlError> {
-        use crate::control_protocol::OPEN_QUEUED;
-        if let Some(problem) =
-            crate::control_methods::params_problem(OPEN_QUEUED, params, &["record"])
-        {
-            return Err(problem);
-        }
-        let record = match params.get("record") {
-            None => None,
-            Some(Value::String(name)) if crate::instance::is_record_name(name) => {
-                Some(name.as_str())
-            }
-            Some(_) => {
-                return Err(ControlError::new(
-                    "bad_request",
-                    format!("{OPEN_QUEUED}: record must name a launch queue record."),
-                ));
-            }
-        };
-        if self.is_shutting_down() {
-            return Err(ControlError::new(
-                "failed",
-                crate::control_protocol::QUITTING,
-            ));
-        }
-        let opened = self
-            .config
-            .data_dir
-            .as_deref()
-            .map_or(0, |dir| crate::instance::deliver_queued(dir, record, self));
-        if self.is_shutting_down() {
-            return Err(ControlError::new(
-                "failed",
-                crate::control_protocol::QUITTING,
-            ));
-        }
-        Ok(json!({ "opened": opened }))
-    }
-
     pub(crate) fn control_admits(&self, connection: u64, method: &str) -> Result<(), ControlError> {
         if connection == 0 {
             return Ok(());
@@ -458,7 +451,7 @@ impl AppCoordinator {
                             "split": state.split_of(tab.id.as_str()).map(|s| s.id.to_string()),
                             "loading": tab.live.loading,
                             "canGoBack": tab.live.can_go_back,
-                            "live": self.engine_tab(&tab.id).is_some(),
+                            "live": self.has_loaded_page(&tab.id),
                         })
                     })
                     .collect::<Vec<_>>()

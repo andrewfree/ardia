@@ -42,22 +42,26 @@ pub(crate) fn sheet_parent(window: &gpui::Window) -> Option<ardia_engine::Native
     unsafe { ardia_engine::macos::retain_window(ns_window.cast()) }
 }
 
+pub fn shows_sheet(window: &ardia_engine::NativeWindow) -> bool {
+    let ns_window = window.handle().as_ptr().cast::<AnyObject>();
+    if ns_window.is_null() {
+        return false;
+    }
+    let sheet: *const AnyObject = unsafe { msg_send![ns_window, attachedSheet] };
+    !sheet.is_null()
+}
+
 pub fn ns_window_of(window: &gpui::Window) -> Option<Retained<AnyObject>> {
     let ns_window = ns_window_ptr(window)?;
     unsafe { Retained::retain(ns_window) }
 }
 
-fn with_native_try_lock<T>(
+fn with_native_unlocked<T>(
     coordinator: &AppCoordinator,
     window: &WindowId,
     act: impl FnOnce(*mut AnyObject) -> T,
 ) -> Option<T> {
-    let engine_window = coordinator
-        .bridge
-        .try_lock()?
-        .windows
-        .by_left(window)
-        .copied()?;
+    let engine_window = coordinator.engine_windows.left(window)?;
     let native = coordinator.hosted_native_window(engine_window)?;
     let pointer = native.handle().as_ptr().cast::<AnyObject>();
     let result = (!pointer.is_null()).then(|| act(pointer));
@@ -66,7 +70,7 @@ fn with_native_try_lock<T>(
 }
 
 pub fn native_handle(coordinator: &AppCoordinator, window: &WindowId) -> Option<HostWindowHandle> {
-    with_native_try_lock(coordinator, window, |ns| HostWindowHandle::from_ptr(ns))?
+    with_native_unlocked(coordinator, window, |ns| HostWindowHandle::from_ptr(ns))?
 }
 
 fn with_native<T>(
@@ -264,7 +268,7 @@ pub fn set_zoomed(
 }
 
 pub fn is_key_window(coordinator: &AppCoordinator, window: &WindowId) -> Option<bool> {
-    with_native_try_lock(coordinator, window, |ns| {
+    with_native_unlocked(coordinator, window, |ns| {
         if MainThreadMarker::new().is_none() {
             return false;
         }

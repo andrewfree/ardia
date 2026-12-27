@@ -1,5 +1,8 @@
 use super::OnChange;
-use super::paths::{ROOT_CHANGED, Root, hit_paths, hits, path_is_below, reported_paths};
+use super::paths::{
+    ITEM_XATTR_MOD, ROOT_CHANGED, Root, hit_paths, hits, path_is_below, reported_paths,
+};
+use super::start_later::{Start, try_until_settled};
 use super::streams::WatchMode;
 use notify::event::{AccessKind, AccessMode, ModifyKind};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -9,11 +12,13 @@ use std::sync::{Arc, Weak, mpsc};
 
 #[path = "backoff.rs"]
 mod backoff;
+#[path = "content.rs"]
+mod content;
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(not(windows), path = "linux.rs")]
 mod platform;
 
-const FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct State {
     watcher: Option<notify::RecommendedWatcher>,
@@ -60,12 +65,18 @@ fn recheck() -> crate::counted::Counted<Delivery> {
 type Deliveries = mpsc::Sender<crate::counted::Counted<Delivery>>;
 
 struct Shared {
+    on_change: Mutex<Option<OnChange>>,
+    #[cfg(test)]
+    refuses_threads: std::sync::atomic::AtomicBool,
     roots: Mutex<Vec<Root>>,
     state: Mutex<State>,
     deliveries: Mutex<Option<Deliveries>>,
-    delivery_alive: Arc<std::sync::atomic::AtomicBool>,
+    delivery_alive: std::sync::atomic::AtomicBool,
     report_changed_paths: bool,
+    seen_content: Mutex<content::SeenContent>,
     clock: crate::clock::Clock,
+    #[cfg(test)]
+    open: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn deliver(shared: &Shared, delivery: crate::counted::Counted<Delivery>) {
@@ -74,12 +85,69 @@ fn deliver(shared: &Shared, delivery: crate::counted::Counted<Delivery>) {
     }
 }
 
-struct DeliveryAlive(Arc<std::sync::atomic::AtomicBool>);
+struct DeliveryAlive(Weak<Shared>);
 
 impl Drop for DeliveryAlive {
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
+        if let Some(shared) = self.0.upgrade() {
+            shared
+                .delivery_alive
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
     }
+}
+
+fn start_delivering(shared: &Arc<Shared>) -> std::io::Result<()> {
+    use std::sync::atomic::Ordering;
+    let mut deliveries = shared.deliveries.lock();
+    if deliveries.is_some() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if shared.refuses_threads.load(Ordering::Acquire) {
+        return Err(std::io::Error::other("no thread"));
+    }
+    let (sender, receiver) = mpsc::channel();
+    let weak = Arc::downgrade(shared);
+    shared.delivery_alive.store(true, Ordering::Release);
+    let started =
+        crate::counted::thread_under("ardia-folder-watch", crate::counted::token(), move || {
+            let _alive = DeliveryAlive(weak.clone());
+            let on_change = weak
+                .upgrade()
+                .and_then(|shared| shared.on_change.lock().take());
+            if let Some(on_change) = on_change {
+                deliver_each(on_change, weak, receiver);
+            }
+        });
+    if started.is_err() {
+        shared.delivery_alive.store(false, Ordering::Release);
+    } else {
+        *deliveries = Some(sender);
+    }
+    started
+}
+
+fn start_again(shared: &Weak<Shared>) -> Start {
+    let Some(shared) = shared.upgrade() else {
+        return Start::Settled;
+    };
+    if start_delivering(&shared).is_err() {
+        return Start::Refused;
+    }
+    let roots = shared.roots.lock();
+    let hits = roots.iter().map(|root| root.watched.clone()).collect();
+    drop(roots);
+    deliver(
+        &shared,
+        crate::counted::Counted::new(Delivery::Changes {
+            hits,
+            refresh: true,
+            reopen: false,
+            rescan: false,
+        }),
+    );
+    Start::Settled
 }
 
 pub struct FolderWatcher {
@@ -115,8 +183,19 @@ fn noticed(shared: &Shared, event: notify::Result<notify::Event>) {
         event.kind,
         EventKind::Modify(ModifyKind::Name(_)) | EventKind::Remove(_)
     );
-    let flags = if moved { ROOT_CHANGED } else { 0 };
-    let changed: Vec<_> = event.paths.into_iter().map(|path| (path, flags)).collect();
+    let flags = match event.kind {
+        _ if moved => ROOT_CHANGED,
+        EventKind::Modify(ModifyKind::Metadata(_)) => ITEM_XATTR_MOD,
+        _ => 0,
+    };
+    let changed: Vec<_> = event
+        .paths
+        .into_iter()
+        .map(|path| {
+            let flags = content_flags(shared, &path, event.kind, flags);
+            (path, flags)
+        })
+        .collect();
     let roots = shared.roots.lock();
     let hit = if rescan {
         roots.iter().map(|root| root.watched.clone()).collect()
@@ -149,6 +228,22 @@ fn noticed(shared: &Shared, event: notify::Result<notify::Event>) {
             rescan,
         }),
     );
+}
+
+fn content_flags(shared: &Shared, path: &std::path::Path, kind: EventKind, flags: u32) -> u32 {
+    if !shared.report_changed_paths {
+        return flags;
+    }
+    let mut seen = shared.seen_content.lock();
+    if flags & ROOT_CHANGED != 0 {
+        seen.forget(path);
+        return flags;
+    }
+    let unchanged = seen.unchanged(path, content::ContentIdentity::of(path));
+    match kind {
+        EventKind::Modify(ModifyKind::Any) if unchanged => ITEM_XATTR_MOD,
+        _ => flags,
+    }
 }
 
 fn deliver_each(
@@ -221,14 +316,28 @@ impl FolderWatcher {
     }
 
     fn build(report_changed_paths: bool, on_change: OnChange) -> FolderWatcher {
-        let (sender, receiver) = mpsc::channel();
-        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let watcher = Self::not_started(report_changed_paths, on_change);
+        if let Err(problem) = start_delivering(&watcher.shared) {
+            log::warn!("[watch] folder changes are delivered once a thread can start: {problem}");
+            let shared = Arc::downgrade(&watcher.shared);
+            try_until_settled("folder watch", move || start_again(&shared));
+        }
+        watcher
+    }
+
+    fn not_started(report_changed_paths: bool, on_change: OnChange) -> FolderWatcher {
         let shared = Arc::new(Shared {
+            on_change: Mutex::new(Some(on_change)),
+            #[cfg(test)]
+            refuses_threads: tests::REFUSES_THREADS.get().into(),
             roots: Mutex::new(Vec::new()),
             deliveries: Mutex::new(None),
-            delivery_alive: Arc::clone(&alive),
+            delivery_alive: std::sync::atomic::AtomicBool::new(false),
             report_changed_paths,
+            seen_content: Mutex::new(content::SeenContent::default()),
             clock: crate::clock::Clock::default(),
+            #[cfg(test)]
+            open: Arc::default(),
             state: Mutex::new(State {
                 watcher: None,
                 #[cfg(not(windows))]
@@ -239,21 +348,6 @@ impl FolderWatcher {
                 backoff: Default::default(),
             }),
         });
-        let weak = Arc::downgrade(&shared);
-        let guard_alive = Arc::clone(&alive);
-        let started = crate::counted::thread_under(
-            "ardia-folder-watch",
-            crate::counted::token(),
-            move || {
-                let _alive = DeliveryAlive(guard_alive);
-                deliver_each(on_change, weak, receiver);
-            },
-        );
-        if let Err(problem) = &started {
-            alive.store(false, std::sync::atomic::Ordering::Release);
-            log::warn!("[watch] folder changes can't be delivered: {problem}");
-        }
-        *shared.deliveries.lock() = started.ok().map(|()| sender);
         FolderWatcher { shared }
     }
 
@@ -308,7 +402,11 @@ impl FolderWatcher {
         }
         let plan = super::streams::watches(&state.roots);
         let weak = Arc::downgrade(shared);
+        #[cfg(test)]
+        let open = tests::OpenWatch::note(shared);
         let noticing = move |event: notify::Result<notify::Event>| {
+            #[cfg(test)]
+            let _open = &open;
             if let Some(shared) = weak.upgrade() {
                 noticed(&shared, event);
             }

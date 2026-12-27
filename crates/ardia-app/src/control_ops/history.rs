@@ -221,11 +221,11 @@ impl Search {
                 .query_raw(requested as u32, 1)
                 .await
                 .map_err(|e| e.to_string())?;
-            let Some(app) = weak.upgrade() else {
+            if weak.strong_count() == 0 {
                 return Err(crate::ipc::LEFT_BEFORE_ANSWER.into());
-            };
+            }
             let search = self.clone();
-            let result = crate::history_sync::history_worker(&app, move || {
+            let result = crate::history_sync::history_worker(weak, move || {
                 ardia_engine::services::parse_service_reply(
                     "ac_history_query",
                     Some(&String::from_utf8_lossy(&raw)),
@@ -345,13 +345,20 @@ fn delete_in_engine(c: &AppCoordinator, groups: Vec<(ProfileId, Vec<String>)>, d
             );
         }
     }
+    let me = c.weak();
     c.spawn(async move {
+        let mut kept = None;
         for reply in replies {
-            if let Err(problem) = reply.await {
-                return done(Err(failed(format!(
-                    "Ardia hid those pages, but the history database didn't delete them, so they may come back after a restart: {problem}"
-                ))));
-            }
+            kept = kept.or(reply.await.err());
+        }
+        let icons_cleared = AppCoordinator::unlisted_icons_cleared(me).await;
+        if let Some(problem) = kept {
+            return done(Err(failed(format!(
+                "Ardia hid those pages, but the history database didn't delete them, so they may come back after a restart: {problem}"
+            ))));
+        }
+        if !icons_cleared {
+            return done(Err(didnt("some of those pages' site icons are still on disk.")));
         }
         done(Ok(json!({ "ok": true })));
     });

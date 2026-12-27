@@ -286,6 +286,9 @@ pub enum EngineEvent {
     Responsive {
         tab: EngineTabId,
     },
+    PageQuestionShown {
+        tab: EngineTabId,
+    },
     MediaAccessChanged {
         tab: EngineTabId,
         access: MediaAccess,
@@ -293,6 +296,7 @@ pub enum EngineEvent {
     TabOffered {
         offer: TabOffer,
     },
+    ExtensionWindowRequest(crate::commands::ExtensionWindowRequest),
     PageScroll {
         view: ViewToken,
         ack: PageScrollAck,
@@ -308,9 +312,11 @@ pub enum EngineEvent {
         activation: LinkActivation,
         urls: Vec<String>,
         sender: Option<UrlSender>,
+        pointer: Option<[f64; 2]>,
     },
     ContinuedActivity {
         url: String,
+        pointer: Option<[f64; 2]>,
     },
     DockReopen,
     WindowRequested {
@@ -324,10 +330,9 @@ pub enum EngineEvent {
     },
 }
 
+mod bus_loss;
 mod coalesce;
 mod loss;
-
-use coalesce::CoalesceKey;
 
 impl EngineEvent {
     pub fn tab(&self) -> Option<EngineTabId> {
@@ -386,6 +391,7 @@ impl EngineEvent {
             | DiscardedChanged { tab, .. }
             | Unresponsive { tab }
             | Responsive { tab }
+            | PageQuestionShown { tab }
             | MediaAccessChanged { tab, .. } => Some(*tab),
             _ => None,
         }
@@ -488,11 +494,12 @@ impl EngineEvent {
                 .iter()
                 .map(|path| std::mem::size_of::<String>() + path.len())
                 .sum(),
-            ContinuedActivity { url } => url.len(),
+            ContinuedActivity { url, .. } => url.len(),
             NotificationRefused { frame_id, id, .. } => frame_id.len() + id.len(),
             PermissionRequested { request, .. } => serialized_weight(request),
             ExtensionInstallPrompt { prompt, .. } => serialized_weight(prompt),
             TabOffered { offer } => offer.id.len() + offer.url.len() + offer.profile.len(),
+            ExtensionWindowRequest(request) => request.weight(),
             DeviceChooser { chooser, .. } => serialized_weight(chooser),
             PasswordPrompt { prompt, .. } => serialized_weight(prompt),
             AutofillPrompt { prompt, .. } => serialized_weight(prompt),
@@ -547,24 +554,6 @@ impl EngineEvent {
                 | WillShutDown
         ) || matches!(self, MenuCommand { command, .. } if TERMINATE_COMMANDS.contains(&command.as_str()))
     }
-
-    fn merge_into(self, older: EngineEvent) -> EngineEvent {
-        match (older, self) {
-            (
-                EngineEvent::RequestsBlocked { count: before, .. },
-                EngineEvent::RequestsBlocked {
-                    tab,
-                    count,
-                    last_url,
-                },
-            ) => EngineEvent::RequestsBlocked {
-                tab,
-                count: before.saturating_add(count),
-                last_url,
-            },
-            (_, newer) => newer,
-        }
-    }
 }
 
 const TERMINATE_COMMANDS: &[&str] = &["terminateRequested", "terminateUnanswered"];
@@ -575,6 +564,7 @@ pub const DEFAULT_EVENT_CAPACITY: usize = 8192;
 const DOWNLOAD_PROGRESS_STATES: [&str; 3] = ["downloading", "in_progress", ""];
 pub const DEFAULT_EVENT_BYTES: usize = 16 * 1024 * 1024;
 pub const OPEN_PROMPT_LIMIT: usize = 256;
+pub const EXTENSION_ACTIVATION: &str = "extension";
 pub const REFUSAL_LIMIT: usize = 256;
 const SMALL_EVENT_BYTES: usize = 64 * 1024;
 const REFUSED_ID_LIMIT: usize = 128;
@@ -737,11 +727,11 @@ struct Limits {
 const SCROLL_HISTORY: usize = 256;
 
 struct QueueState {
-    slots: VecDeque<Option<(EngineEvent, Option<CoalesceKey>, EventStamp)>>,
+    slots: VecDeque<Option<(EngineEvent, Option<coalesce::CoalesceKey>, EventStamp)>>,
     head_seq: u64,
     live: usize,
     bytes: usize,
-    latest: HashMap<CoalesceKey, u64>,
+    latest: HashMap<coalesce::CoalesceKey, u64>,
     lost_scrolls: Recent<ViewToken, bool, SCROLL_HISTORY>,
     require_scroll_begin: bool,
     refused: VecDeque<(EngineEvent, EventStamp)>,
@@ -772,7 +762,7 @@ impl QueueState {
     }
 
     fn insert(&mut self, mut event: EngineEvent, stamp: EventStamp) {
-        if self.finished {
+        if self.finished || self.loss.staged() {
             return;
         }
         let key = event.coalesce_key();
@@ -1588,6 +1578,46 @@ mod tests {
             (ins.tab(), ins.window(), E::Started.tab()),
             (Some(t(3)), Some(w(2)), None)
         );
+    }
+
+    #[test]
+    fn extension_window_requests_count_against_the_byte_budget() {
+        let (bus, ev) = sub(EventBus::with_limits(10, 1024));
+        bus.publish(E::ExtensionWindowRequest(
+            crate::commands::ExtensionWindowRequest::CreateWindow {
+                request: "c1".into(),
+                tabs: Vec::new(),
+                urls: vec![format!("https://a.test/{}", "x".repeat(16 * 1024))],
+                focused: true,
+                state: crate::commands::ExtensionWindowState::Normal,
+                popup: false,
+                profile: None,
+                incognito: false,
+            },
+        ));
+        assert!(matches!(
+            ev.drain().as_slice(),
+            [E::EventsDropped { count: 1, .. }]
+        ));
+    }
+
+    #[test]
+    fn transport_loss_wakes_and_stamps_each_subscriber() {
+        let (bus, first) = sub(EventBus::new());
+        let second = bus.subscribe();
+        let wakes = count_wakes(&first);
+        second.set_stamp(|| Some("second".into()));
+        bus.record_loss(0, true);
+        bus.record_loss(2, false);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(first.drain(), [drop_ev(2)]);
+        assert_eq!(
+            second.drain_stamped(),
+            [(drop_ev(2), Some("second".into()))]
+        );
+        bus.close();
+        bus.record_loss(1, false);
+        assert!(first.is_finished() && second.is_finished());
     }
 
     #[test]

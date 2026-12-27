@@ -31,6 +31,9 @@ use crate::settings::memo::{Listed, Memos, Same, SameArc, group_piece, wrapped};
 use crate::settings::rows::{self, Act, Control, Custom, Pane, Row, rows_for};
 use crate::settings::shortcut_rows::{command_rows, expanded_rows, menu_anchor};
 
+mod app_icon;
+#[cfg_attr(target_os = "macos", path = "panes/macos.rs")]
+mod platform;
 mod shortcut_names;
 
 use crate::settings::subpages::Preferences;
@@ -141,13 +144,6 @@ pub fn body_text() -> gpui::Div {
 
 pub fn caption_text() -> gpui::Div {
     TextRole::Caption.apply(div())
-}
-
-pub fn small_text() -> gpui::Div {
-    use crate::primitives::tokens::{line_height, type_size};
-    div()
-        .text_size(px(type_size::small()))
-        .line_height(px(line_height::body()))
 }
 
 pub fn snap(value: f64, min: f64, max: f64, step: f64) -> f64 {
@@ -644,11 +640,9 @@ pub fn description(view: &SettingsWindowView, row: &Row) -> Option<SharedString>
         "general.engineMode" if view.host.engine_mode_switching() => {
             Some(crate::settings::engines::mode_footer(view))
         }
-        "general.openAtLogin" if view.login.is_some_and(|login| login.needs_approval) => Some(
-            crate::platform_copy::PlatformCopy::current()
-                .open_at_login_approval
-                .to_owned(),
-        ),
+        "general.openAtLogin" if view.login.is_some_and(|login| login.needs_approval) => {
+            Some(crate::platform_copy::OPEN_AT_LOGIN_APPROVAL.to_owned())
+        }
         "profiles.icon"
         | "profiles.syncThisProfile"
         | "profiles.clearBrowsingData"
@@ -1467,39 +1461,17 @@ fn profile_colour(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
     else {
         return div().into_any_element();
     };
-    let preset = target.preset;
-    let detail = target.detail();
-    let chosen = Some(preset);
-    let edited = target
-        .stored
-        .as_deref()
-        .map(|theme| crate::primitives::theme_bridge::hsla(theme.accent()));
-    let swatch_row = div()
-        .debug_selector(move || format!("setting:{}", row.id))
-        .child(
-            FormRow::new(SharedString::from(format!("setting:{}", row.id)), &p)
-                .title(rows::shown_keys(row.title))
-                .description(detail)
-                .reveal(view.flash_glow(row.id))
-                .child(te::swatches(&view.emit, &profile_id, chosen, edited)),
-        )
-        .into_any_element();
-    let editor = div()
-        .p(px(space::L))
-        .child(te::editor(
-            &view.emit,
-            &view.host,
-            target,
-            view.theme_stop,
-            &p,
-        ))
-        .into_any_element();
+    let editor = div().child(te::editor(
+        &view.emit,
+        &view.host,
+        target,
+        view.theme_stop,
+        &p,
+        te::arc_button(view, profile_id),
+    ));
     div()
-        .child(
-            crate::primitives::list::group_header(&p, "Theme", None)
-                .child(te::arc_button(view, profile_id)),
-        )
-        .child(group(&p, vec![swatch_row, editor]))
+        .child(crate::primitives::list::group_header(&p, "Theme", None))
+        .child(revealed_block(view, row, editor))
         .into_any_element()
 }
 
@@ -1987,90 +1959,7 @@ type MenuLayout = (
 
 fn menu_layout() -> &'static MenuLayout {
     static LAYOUT: OnceLock<MenuLayout> = OnceLock::new();
-    LAYOUT.get_or_init(build_menu_paths)
-}
-
-#[cfg(target_os = "macos")]
-fn build_menu_paths() -> MenuLayout {
-    use crate::settings::shortcut_rows::listed_per_variant;
-    use ardia_engine::macos::menu::{Menu, MenuContext, MenuItem, dia_menu_bar};
-    fn shortcut_id(id: &str, arg: Option<&str>) -> String {
-        match (id, arg) {
-            ("quit", _) => "std:quit:".to_owned(),
-            (id, Some(arg)) if listed_per_variant(id) => format!("{id}:{arg}"),
-            _ => id.to_owned(),
-        }
-    }
-
-    fn walk(
-        menu: &Menu,
-        hidden: bool,
-        path: &mut Vec<String>,
-        out: &mut HashMap<String, Vec<String>>,
-    ) {
-        path.push(menu.title.clone());
-        for item in &menu.items {
-            match item {
-                MenuItem::Command(command)
-                    if (command.hidden == hidden && command.arg.is_none())
-                        || (!hidden && listed_per_variant(&command.command)) =>
-                {
-                    let id = shortcut_id(&command.command, command.arg.as_deref());
-                    out.entry(id).or_insert_with(|| path.clone());
-                }
-                MenuItem::Standard(standard)
-                    if !hidden && !standard.hidden && !standard.alternate =>
-                {
-                    out.entry(format!("std:{}", standard.action))
-                        .or_insert_with(|| path.clone());
-                }
-                MenuItem::Submenu(menu) => walk(menu, hidden, path, out),
-                _ => {}
-            }
-        }
-        path.pop();
-    }
-    let bar = dia_menu_bar(&MenuContext {
-        app_name: "Ardia".to_owned(),
-        ..MenuContext::default()
-    });
-    let mut out = HashMap::new();
-    for hidden in [false, true] {
-        for menu in &bar.menus {
-            walk(menu, hidden, &mut Vec::new(), &mut out);
-        }
-    }
-    let order = bar.menus.iter().map(|menu| menu.title.clone()).collect();
-    let mut positions = HashMap::new();
-    fn standards(items: &[MenuItem], positions: &mut HashMap<String, usize>, at: &mut usize) {
-        for item in items {
-            match item {
-                MenuItem::Command(command) => {
-                    let id = shortcut_id(&command.command, command.arg.as_deref());
-                    positions.entry(id).or_insert(*at);
-                    *at += 1;
-                }
-                MenuItem::Standard(standard) => {
-                    positions
-                        .entry(format!("std:{}", standard.action))
-                        .or_insert(*at);
-                    *at += 1;
-                }
-                MenuItem::Submenu(menu) => standards(&menu.items, positions, at),
-                MenuItem::Separator => {}
-            }
-        }
-    }
-    let mut at = 0;
-    for menu in &bar.menus {
-        standards(&menu.items, &mut positions, &mut at);
-    }
-    (out, order, positions)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn build_menu_paths() -> MenuLayout {
-    (HashMap::new(), Vec::new(), HashMap::new())
+    LAYOUT.get_or_init(platform::build_menu_paths)
 }
 
 #[derive(Clone)]
@@ -2285,7 +2174,7 @@ fn resolve_shortcuts(view: &SettingsWindowView) -> Vec<ResolvedShortcut> {
             crate::keybindings::mouse_chord(stored).map(|chord| (id.as_str(), chord))
         })
         .collect();
-    let mut listed: Vec<ListedShortcut> = command_rows()
+    let mut listed: Vec<ListedShortcut> = command_rows(platform)
         .filter(|(_, id, _)| {
             paths.contains_key(menu_anchor(id)) || (paths.is_empty() && !id.starts_with("std:"))
         })
@@ -2666,22 +2555,7 @@ fn app_icon_picker(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
                     )
                     .map(|face| PushButton::picture_frame(face, group_name, selected, &p)),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::XS))
-                    .when(selected, |this| {
-                        this.child(icon(Icon::CheckCircleFill, 12., p.form_accent))
-                    })
-                    .child(
-                        div()
-                            .text_size(px(crate::primitives::tokens::type_size::small()))
-                            .text_color(if selected { p.text } else { p.text_secondary })
-                            .truncate()
-                            .child(choice.name.clone()),
-                    ),
-            )
+            .child(app_icon::label(choice, selected, &p))
     };
     let choices = view.app_icons();
     let both = choices.iter().any(|c| c.flat) && choices.iter().any(|c| !c.flat);
@@ -3345,11 +3219,11 @@ pub fn kept_site_sheet(view: &SettingsWindowView, error: Option<&'static str>) -
                 .debug_selector(|| "kept-site-field".into()),
         )
         .when_some(error, |this, error| {
-            this.child(
-                crate::primitives::sheets::sheet_note(p.destructive)
-                    .debug_selector(|| "kept-site-error".into())
-                    .child(error),
-            )
+            this.child(crate::primitives::sheets::sheet_message(
+                p.destructive,
+                "kept-site-error",
+                error,
+            ))
         })
         .child(dialog_actions(
             None,
@@ -3570,11 +3444,11 @@ pub fn clean_up_sheet(view: &SettingsWindowView, unit: &'static str, invalid: bo
                 .child(popup(view, "cleanUpUnit", unit_label, 110., false, units)),
         )
         .when(invalid, |this| {
-            this.child(
-                crate::primitives::sheets::sheet_note(p.destructive)
-                    .debug_selector(|| "clean-up-invalid".into())
-                    .child(crate::i18n::t("Enter a number above zero, up to 365 days.")),
-            )
+            this.child(crate::primitives::sheets::sheet_message(
+                p.destructive,
+                "clean-up-invalid",
+                crate::i18n::t("Enter a number above zero, up to 365 days."),
+            ))
         })
         .child(dialog_actions(
             None,
@@ -3927,7 +3801,7 @@ fn resolve_key_hits(view: &SettingsWindowView) -> Vec<KeyHit> {
     );
     let keys = combo.format(platform);
     let paths = menu_paths();
-    command_rows()
+    command_rows(platform)
         .chain(expanded_rows(&view.state))
         .map(|(_, id, title)| (id, title))
         .filter(|(id, _)| {

@@ -201,6 +201,15 @@
   "synced": true
  },
  {
+  "key": "commandBarSwitchToTab",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": true,
+  "writable": true,
+  "synced": true
+ },
+ {
   "key": "showSelectionSearch",
   "schema": {
    "type": "boolean"
@@ -512,6 +521,20 @@
    ]
   },
   "default": "peek",
+  "writable": true,
+  "synced": true
+ },
+ {
+  "key": "switchToExistingTab",
+  "schema": {
+   "type": "string",
+   "enum": [
+    "off",
+    "sameWindow",
+    "everywhere"
+   ]
+  },
+  "default": "off",
   "writable": true,
   "synced": true
  },
@@ -1319,7 +1342,7 @@
     "thin"
    ]
   },
-  "default": "system",
+  "default": "thin",
   "writable": true,
   "synced": true
  },
@@ -1703,6 +1726,15 @@
    "type": "boolean"
   },
   "default": false,
+  "writable": true,
+  "synced": false
+ },
+ {
+  "key": "littleArdiaStaysOnTop",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": true,
   "writable": true,
   "synced": false
  },

@@ -5,6 +5,7 @@ use crate::groups::pinned_group_members;
 use crate::model::Millis;
 use crate::state::BrowserState;
 use crate::tab_share::{family_key, shares_tabs};
+use crate::tab_use::KeptOpen;
 use crate::tabs::Tab;
 use crate::windows::WindowKind;
 use crate::{ProfileId, TabId, WindowId};
@@ -174,6 +175,7 @@ struct Inactivity<'a> {
     grouped: HashSet<TabId>,
     in_split: HashSet<TabId>,
     kept: HashSet<String>,
+    open: KeptOpen<'a>,
 }
 
 impl<'a> Inactivity<'a> {
@@ -188,6 +190,7 @@ impl<'a> Inactivity<'a> {
                 .collect(),
             in_split: s.splits.values().flat_map(|v| v.tab_ids()).collect(),
             kept: protected_families(s),
+            open: KeptOpen::of(s),
         }
     }
 
@@ -195,7 +198,7 @@ impl<'a> Inactivity<'a> {
         Some(&t.id) == self.active.as_ref()
             || self.kept.contains(&family_key(t))
             || s.in_pinned_container(t.id.as_str())
-            || t.live.audible
+            || self.open.keeps(&t.id)
     }
 
     fn expires(&self, s: &BrowserState, t: &Tab) -> bool {
@@ -254,18 +257,14 @@ fn candidates_with(
         .collect();
     let mut out: HashSet<TabId> = HashSet::new();
     if include_duplicates {
-        let mut by_page: Vec<(PageKey<'_>, Vec<&Tab>)> = Vec::new();
+        let mut by_page: HashMap<PageKey<'_>, Vec<&Tab>> = HashMap::new();
         for t in &tabs {
             if t.url.is_empty() {
                 continue;
             }
-            let key = same_page_key(&t.url);
-            match by_page.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, same)) => same.push(t),
-                None => by_page.push((key, vec![t])),
-            }
+            by_page.entry(same_page_key(&t.url)).or_default().push(t);
         }
-        for (_, same) in &by_page {
+        for same in by_page.values() {
             if same.len() < 2 {
                 continue;
             }

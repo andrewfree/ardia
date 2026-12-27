@@ -39,6 +39,19 @@ class WindowsApiV2Tests(unittest.TestCase):
         self.assertIn('ExtensionViewPlaced', called)
         self.assertEqual(called - declared, set())
 
+    def test_moving_any_window_on_the_ui_thread_keeps_pages_running(self):
+        for header in ('base/task/current_thread.h', 'base/win/current_module.h'):
+            self.assertIn(f'#include "{header}"', self.host)
+        self.assertRegex(method_body(self.host, 'void CALLBACK MoveLoopStarting('),
+                         r'\) \{\s*if \(base::CurrentThread::Get\(\)->ApplicationTasksAllowedInNativeNestedLoop\(\)\) \{\s*'
+                         r'base::CurrentThread::ScopedAllowApplicationTasksInNativeNestedLoop \w+;\s*\}$')
+        self.assertRegex(method_body(self.host, 'void Host::Start('),
+                         r'move_loop_hook_ = ::SetWinEventHook\(\s*'
+                         r'EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZESTART, CURRENT_MODULE\(\),\s*'
+                         r'&MoveLoopStarting, ::GetCurrentProcessId\(\), ::GetCurrentThreadId\(\),\s*'
+                         r'WINEVENT_INCONTEXT\);')
+        self.assertIn('::UnhookWinEvent(move_loop_hook_);', method_body(self.host, 'void Host::Stop('))
+
     def test_devtools_uses_shared_tab_observation_and_close(self):
         state = (WIN / 'tab_state.cc').read_text()
         self.assertIn('using TabState = ardia::desktop::DesktopTabObserver;', (WIN / 'tab_state.h').read_text())
@@ -88,14 +101,19 @@ class WindowsApiV2Tests(unittest.TestCase):
         ext_op = method_body(self.host, 'void Host::DispatchExtensionViewOp(')
         self.assertIn('op == "nativeView"', ext_op)
         self.assertIn('WindowOfNative(hosted.view->native_window())', ext_op)
-        self.assertIn('std::move(reply).Run(base::Value());', ext_op)
-        self.assertNotIn('result.Set("handle", base::Value())', ext_op)
+        self.assertIn('ardia::desktop::WantsDesktopPageView(args)', ext_op)
+        self.assertIn('ardia::desktop::DesktopNativeViewReply(', ext_op)
+        self.assertNotIn('result.Set("handle"', ext_op)
         self.assertIn('op == "hasLiveFrame"', ext_op)
         self.assertIn('ardia::desktop::HasLiveDesktopFrame(hosted.view->contents(), args)', ext_op)
 
         window_op = method_body(self.host, 'void Host::DispatchWindowOp(')
         for op in ('"close"', '"setInternal"', '"setAutomation"', '"openExtensionView"'):
             self.assertIn(op, window_op)
+        self.assertIn('ardia::desktop::DispatchDesktopWindowOp(op, args, ParentId(window),', window_op)
+        engine_op = method_body(self.host, 'void Host::DispatchEngineOp(')
+        self.assertIn('ardia::desktop::DispatchDesktopEngineOp(', engine_op)
+        self.assertIn('ardia::desktop::DesktopEngineOpHooks())', engine_op)
 
         open_ext = method_body(self.host, 'void Host::OpenExtensionView(')
         self.assertIn('FindLoadedProfile(', open_ext)
@@ -105,6 +123,7 @@ class WindowsApiV2Tests(unittest.TestCase):
         find_loaded = method_body(self.profiles, 'Profile* FindLoadedProfile(')
         self.assertIn('ParseDesktopProfile(', find_loaded)
         self.assertIn('DesktopProfilePath(manager, *parsed)', find_loaded)
+        self.assertIn('IsProfileDeletionPending(path)', find_loaded)
         self.assertNotIn('parsed.directory.empty()', find_loaded)
 
         self.assertIn('Host::Get()->IsAutomationBrowser(browser)', self.host_visibility)
@@ -278,6 +297,7 @@ class WindowsApiV2Tests(unittest.TestCase):
         self.assertIn('BuildTabCallHooks(false,', tab_op)
         self.assertIn('DispatchDesktopTabOp(', tab_op)
         self.assertNotIn('hooks.native_view', self.tab_calls)
+        self.assertNotIn('hooks.discard', self.tab_calls)
 
 
 if __name__ == '__main__':
