@@ -6,9 +6,6 @@ use crate::host::{ProfileFlagKind as Flag, UtilityWindowKind};
 use crate::primitives::icons::Icon;
 use ardia_state::settings::{OnLaunch, Settings};
 
-#[cfg(test)]
-use std::collections::HashSet;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pane {
     General,
@@ -1509,6 +1506,7 @@ pub fn search_in(query: &str, settings: &Settings, system: &System) -> Vec<&'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn has_hit(query: &str, settings: &Settings, id: &str) -> bool {
         search(query, settings).iter().any(|row| row.id == id)
