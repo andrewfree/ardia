@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -121,12 +122,14 @@ pub(crate) fn read_state(dir: &Path) -> Option<DailyState> {
 
 impl Client {
     pub fn daily_count_enabled(&self) -> Option<bool> {
-        self.daily.lock().as_ref().map(|state| state.enabled)
+        self.daily_enabled
+            .as_ref()
+            .map(|choice| choice.load(Ordering::Acquire))
     }
 
     pub fn set_daily_count_enabled(&self, enabled: bool) -> bool {
         let mut daily = self.daily.lock();
-        let Some(state) = daily.as_mut() else {
+        let (Some(state), Some(choice)) = (daily.as_mut(), &self.daily_enabled) else {
             return false;
         };
         if state.enabled == enabled {
@@ -141,6 +144,7 @@ impl Client {
             return false;
         }
         *state = next;
+        choice.store(enabled, Ordering::Release);
         true
     }
 }
