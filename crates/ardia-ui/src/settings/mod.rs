@@ -2,7 +2,6 @@ pub mod add_extension;
 pub mod automations;
 mod confirmations;
 pub mod containers;
-mod daily_count;
 pub mod data;
 mod delete_profile;
 pub mod destination;
@@ -31,6 +30,7 @@ mod slots;
 pub mod strip_mode_previews;
 pub mod subpages;
 pub mod sync_sheets;
+mod telemetry_controls;
 pub mod theme_section;
 pub mod updates;
 
@@ -63,7 +63,7 @@ use crate::settings::rows::Pane;
 use crate::store_link::StoreLink;
 use crate::window::backdrop::BackdropDriver;
 use crate::window::caption_buttons;
-use daily_count::DailyCountSave;
+use telemetry_controls::DailyCountSave;
 
 pub const TITLEBAR: f32 = 52.0;
 pub const NAV_WIDTH: f32 = 208.;
@@ -1948,14 +1948,8 @@ impl SettingsWindowView {
             }
             "settings:dailyCount:true" => self.set_daily_count(true, cx),
             "settings:dailyCount:false" => self.set_daily_count(false, cx),
-            "settings:sharing:true" | "settings:sharing:false" => {
-                self.host.set_sharing(
-                    id.ends_with(":true"),
-                    ardia_telemetry::SharingSource::Settings,
-                    None,
-                );
-                cx.notify();
-            }
+            "settings:sharing:true" => self.set_usage_sharing(true, cx),
+            "settings:sharing:false" => self.set_usage_sharing(false, cx),
             other if other.starts_with(theme_section::STOP_COMMAND) => {
                 if let Ok(index) = other[theme_section::STOP_COMMAND.len()..].parse::<usize>() {
                     self.theme_stop = index;

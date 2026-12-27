@@ -33,4 +33,10 @@ impl SettingsWindowView {
         })
         .detach();
     }
+
+    pub(super) fn set_usage_sharing(&self, enabled: bool, cx: &mut Context<Self>) {
+        self.host
+            .set_sharing(enabled, ardia_telemetry::SharingSource::Settings, None);
+        cx.notify();
+    }
 }
