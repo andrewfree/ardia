@@ -22,6 +22,8 @@ use proptest::test_runner::TestRunner;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+mod engine_groups;
+
 #[derive(Clone, Debug)]
 enum Op {
     OpenWindow(u8, bool),
@@ -1740,7 +1742,8 @@ classify_actions! {
         OpenPeekAt
     }
     not_layout {
-        SetWindowFrame SetFullScreen ToggleSidebar SetSidebarPeeking SetLastTabKeepsWindow
+        SetWindowFrame SetFullScreen ToggleSidebar SetAutoHideTabs SetSidebarPeeking
+        SetLastTabKeepsWindow
         SetTabLayout RenameTab SetTileLetters SetTabLiveItem SetTabIcon SetMuted SetSiteMuted
         SetZoom SetEngine MarkPageMade RequestAgain SetPrompts ForgetPages ReturnToPinnedUrl
         ToggleReopenAtPinnedUrl SetSyncMark RememberFolderLooks ForgetFolderLooks
@@ -2075,25 +2078,27 @@ fn restoring_a_layout_over_a_full_window_keeps_a_sleeping_pins_page() {
 
 #[test]
 fn moving_a_split_group_to_another_profile_keeps_its_panes_unpinned() {
-    use Op::*;
     let mut w = World::new();
-    w.open();
-    for op in [
-        CloseWindow(0),
-        OpenWindow(2, false),
-        OpenWindow(2, false),
-        CreateProfile,
-        Close(vec![0], false),
-        OpenWindow(2, false),
-        Move(158, 89, 0),
-        Pin(90, 2),
-        Group(vec![55]),
-        Split(vec![187, 48], false),
-    ] {
-        w.act(action(&w.state, &op).expect("setup action"));
-        check_invariants(&w.state);
-    }
-    let move_group = action(&w.state, &MoveGroupToProfile(0, 31, false)).expect("profile move");
+    let window = w.open();
+    let away = w.create_profile("Away");
+    let row = w.open_tab(&window, "https://row.example/");
+    let grouped = w.open_tab(&window, "https://grouped.example/");
+    w.set_pin(&row, Some(TabPin::Row));
+    let made = w.act(Action::CreateGroup {
+        tabs: vec![grouped.clone()],
+        name: "G".into(),
+    });
+    w.act(Action::SplitTabs {
+        tabs: vec![grouped, row],
+        orientation: Orientation::Vertical,
+    });
+    check_invariants(&w.state);
+    let move_group = Action::MoveGroupToProfile {
+        group: made.group.expect("the group"),
+        profile: away,
+        background: false,
+        place: None,
+    };
     let moved = w.act(move_group).group.expect("the moved group");
     check_invariants(&w.state);
     let panes = &w.state.groups[&moved].tab_ids;
@@ -2780,5 +2785,344 @@ fn a_page_that_can_still_be_reached_is_not_reported_as_lost() {
             [TabId::new(page)],
             "{name}: a page that is gone is lost"
         );
+    }
+}
+
+#[test]
+fn turning_sharing_off_leaves_no_key_shared_by_blank_tabs_or_split_panes() {
+    use Lane::*;
+    use Op::*;
+    for ops in [
+        vec![
+            OpenWindow(0, false),
+            SplitPane(0, 0),
+            OpenWindow(2, false),
+            Close(vec![142], false),
+            SplitPane(62, 0),
+            NewTab(225, false, None, false),
+            Settings(81),
+            RemovePane(0),
+            OpenWindow(0, false),
+            DropPinnedRows(vec![20], None),
+            NewTab(14, false, None, false),
+            DropIntoSplit(8, 151, 1),
+            DropTabsInProfile(vec![99], 0, None, Row),
+            Cycle(188, false),
+            RestoreLayout(32, 89, false),
+            PinTabs(vec![18], 0),
+            FocusWindow(0),
+            OpenWindow(0, false),
+            FocusWindow(0),
+            Settings(186),
+        ],
+        vec![
+            NewTab(0, true, None, false),
+            CleanUp(vec![92]),
+            SplitPane(0, 0),
+            DropPinnedRows(vec![0], None),
+            OpenWindow(0, false),
+            ReplaceSplitPane(0, 0, 0),
+            Reopen(None),
+            Settings(214),
+            DropPinnedRows(vec![0], None),
+            MoveGroupToWindow(0, 0),
+            DropIntoSplit(0, 157, 0),
+            CleanUp(vec![19]),
+            Settings(67),
+        ],
+        vec![
+            Pin(0, 1),
+            CloseWindow(0),
+            OpenWindow(0, false),
+            TileFolder(vec![47], 158, None),
+            Close(vec![71], false),
+            Duplicate(0),
+            NewTab(0, false, None, false),
+            RestoreCrafted(
+                0,
+                Box::new(Crafted {
+                    tabs: vec![
+                        (0, None, None, None, false),
+                        (0, None, None, None, false),
+                        (2, None, None, None, false),
+                        (1, None, None, Some(0), false),
+                        (0, None, None, None, false),
+                    ],
+                    groups: vec![],
+                    folders: 0,
+                    splits: vec![],
+                    active: None,
+                    wild: false,
+                }),
+                false,
+            ),
+            Group(vec![74, 52]),
+            TearOff(vec![0]),
+            Settings(242),
+            Ungroup(0),
+            Settings(88),
+        ],
+        vec![
+            NewTab(0, false, None, false),
+            NewTab(0, false, None, false),
+            GroupTabs(vec![21], false),
+            Settings(81),
+            RemovePane(0),
+            PinTabs(vec![28], 0),
+            SplitBeside(79, 0),
+            ClosePeek(0),
+            FocusWindow(0),
+            TearOff(vec![10]),
+            RestoreCrafted(
+                0,
+                Box::new(Crafted {
+                    tabs: vec![],
+                    groups: vec![],
+                    folders: 0,
+                    splits: vec![],
+                    active: None,
+                    wild: false,
+                }),
+                false,
+            ),
+            Peek(0),
+            PinGroup(0, true),
+            FocusWindow(0),
+            FocusWindow(0),
+            PinGroup(0, false),
+            Undo(0),
+            Settings(88),
+        ],
+    ] {
+        let checked = keeps_the_state_consistent(&ops);
+        assert!(checked.is_ok(), "{ops:?}: {checked:?}");
+    }
+}
+
+#[test]
+fn a_reopened_folder_joins_its_copy_in_a_window_that_still_has_it() {
+    let ops = [
+        Op::Settings(4),
+        Op::Group(vec![0]),
+        Op::OpenWindow(1, false),
+        Op::Commit(62, false),
+        Op::Duplicate(162),
+        Op::Close(vec![198, 91], true),
+        Op::Reopen(None),
+        Op::TearOff(vec![0]),
+        Op::Close(vec![30, 43, 61], false),
+        Op::NewNestedGroup(187),
+        Op::DropPinnedRows(vec![90], None),
+        Op::Reopen(None),
+        Op::Reopen(None),
+    ];
+    let checked = keeps_the_state_consistent(&ops);
+    assert!(checked.is_ok(), "{checked:?}");
+}
+
+#[test]
+fn moves_into_little_ardia_and_an_undone_clear_leave_no_key_shared() {
+    use Lane::*;
+    use Op::*;
+    for ops in [
+        vec![
+            OpenWindow(0, false),
+            DropPinnedRows(vec![126], None),
+            OpenWindow(2, false),
+            Move(152, 17, 0),
+            Move(142, 43, 0),
+        ],
+        vec![
+            Pin(0, 1),
+            Navigate(0),
+            OpenWindow(0, false),
+            OpenWindow(2, false),
+            Move(116, 17, 0),
+            PinnedUrl(30, true),
+        ],
+        vec![
+            GroupTabs(vec![0], true),
+            OpenWindow(0, false),
+            OpenWindow(2, false),
+            OpenWindow(0, false),
+            MoveGroupToWindow(39, 42),
+            MoveGroupToWindow(78, 43),
+        ],
+        vec![
+            Navigate(0),
+            DropTabsInProfile(vec![0], 0, None, Row),
+            OpenWindow(0, false),
+            OpenWindow(2, false),
+            NewTab(1, false, None, false),
+            NewTab(13, false, None, false),
+            MoveBehind(236, 80, None),
+            Clear(228),
+        ],
+        vec![
+            Activate(0),
+            CreateProfile,
+            Settings(0),
+            SplitPane(0, 0),
+            RemoveEmptySplitPane(0),
+            Pin(0, 1),
+            TearOff(vec![0]),
+            MoveTabsToProfile(vec![2], 187, None, false),
+            Close(vec![74], false),
+            DropTabsInProfile(vec![130], 134, None, List(None)),
+            Clear(1),
+        ],
+    ] {
+        let checked = keeps_the_state_consistent(&ops);
+        assert!(checked.is_ok(), "{ops:?}: {checked:?}");
+    }
+}
+
+#[test]
+fn ending_a_split_loses_no_page_its_shared_tab_shows_elsewhere() {
+    use Lane::*;
+    use Op::*;
+    for ops in [
+        vec![
+            FocusWindow(0),
+            SplitBeside(0, 0),
+            Settings(242),
+            MoveGroupToProfile(0, 0, false),
+            Group(vec![0]),
+            DuplicateGroup(0),
+            OpenWindow(1, false),
+            NewTab(0, false, None, false),
+            NewTab(35, true, None, false),
+            RemovePane(0),
+            RestoreCrafted(
+                48,
+                Box::new(Crafted {
+                    tabs: vec![(0, None, None, None, false), (1, None, None, None, false)],
+                    groups: vec![],
+                    folders: 0,
+                    splits: vec![],
+                    active: Some(1),
+                    wild: false,
+                }),
+                true,
+            ),
+            CloseElsewhere(vec![5, 4], false),
+            Move(0, 0, 0),
+            Commit(136, false),
+            OpenWindow(1, false),
+            TearOff(vec![212]),
+            SplitPane(220, 0),
+            RestoreClosed(0, None),
+            OpenWindow(0, false),
+            PinTabs(vec![15], 0),
+            Unsplit(0),
+        ],
+        vec![
+            RestoreCrafted(
+                0,
+                Box::new(Crafted {
+                    tabs: vec![
+                        (1, None, None, None, false),
+                        (0, Some(0), None, None, false),
+                        (0, Some(0), None, None, false),
+                        (1, None, None, None, false),
+                    ],
+                    groups: vec![(None, false, false)],
+                    folders: 0,
+                    splits: vec![],
+                    active: None,
+                    wild: false,
+                }),
+                true,
+            ),
+            Settings(130),
+            PinGroup(0, false),
+            NewTab(0, false, None, false),
+            ClearRecentlyClosed(None),
+            Close(vec![199], false),
+            ForgetTabs(vec![35]),
+            DeleteGroup(0),
+            Commit(0, false),
+            OpenWindow(1, false),
+            TearOff(vec![8]),
+            SplitPane(29, 0),
+            OpenWindow(0, false),
+            SplitLinkTab(215, 172),
+            MoveBehind(172, 8, None),
+            SplitPane(0, 0),
+            DropPinnedRows(vec![135, 29], None),
+        ],
+        vec![
+            SplitPane(0, 1),
+            NewTab(0, false, None, false),
+            Peek(0),
+            SplitPane(0, 0),
+            Close(vec![4], false),
+            RestoreLayout(0, 0, true),
+            NewTab(0, false, None, false),
+            Group(vec![88]),
+            PinGroup(0, true),
+            PutTabInPane(0, 67, 31),
+            DropIntoSplit(11, 142, 1),
+            NewNestedGroup(0),
+            PutTabInPane(0, 159, 23),
+            TearOff(vec![0]),
+            Settings(123),
+            PinTabs(vec![125], 0),
+            Commit(1, false),
+            Undo(0),
+            RemovePane(0),
+            Unsplit(0),
+        ],
+        vec![
+            SplitPane(0, 0),
+            Settings(11),
+            Rearrange(Box::new(GroupTabs(vec![0], true))),
+            OpenWindow(1, false),
+            NewNestedGroup(0),
+            TearOff(vec![32]),
+            SplitPane(8, 0),
+            Close(vec![139], false),
+            OpenWindow(1, false),
+            CloseWindow(69),
+            LeaveGroups(43),
+            ForgetTabs(vec![122]),
+            OpenWindow(1, false),
+            Commit(117, false),
+            Close(vec![29], false),
+        ],
+        vec![
+            Navigate(0),
+            Undo(0),
+            DropTabsInProfile(vec![0], 0, None, Tile),
+            Close(vec![0], false),
+            Clear(0),
+            NewTab(32, true, None, true),
+            Commit(198, false),
+            NewTab(254, true, Some(15), false),
+            SplitPane(0, 0),
+            CloseDuplicates(0),
+            Pin(2, 2),
+            Settings(4),
+            RestoreLayout(0, 0, true),
+            AddToGroup(0, 0),
+            RemovePane(199),
+            TearOff(vec![19]),
+            Activate(126),
+            Close(vec![188], false),
+            ClearRecentlyClosed(None),
+            OpenWindow(0, true),
+            Clear(3),
+            SplitPane(39, 0),
+            NewTab(0, true, None, false),
+            Pin(3, 0),
+            OpenWindow(1, false),
+            MoveGroupToProfile(0, 0, false),
+            NewTab(0, false, None, false),
+            NewTab(0, false, None, false),
+            Close(vec![27], false),
+        ],
+    ] {
+        let checked = keeps_the_state_consistent(&ops);
+        assert!(checked.is_ok(), "{ops:?}: {checked:?}");
     }
 }
